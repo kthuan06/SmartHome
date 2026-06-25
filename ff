@@ -1,1 +1,327 @@
+import json
+import time
+from datetime import datetime
 
+import numpy as np
+import pandas as pd
+import joblib
+
+import firebase_admin
+from firebase_admin import credentials, db
+
+
+# =====================================================
+# FIREBASE CONFIG
+# =====================================================
+DATABASE_URL = "https://YOUR_PROJECT_ID-default-rtdb.firebaseio.com/"
+
+cred = credentials.Certificate("firebase-key.json")
+
+if not firebase_admin._apps:
+    firebase_admin.initialize_app(cred, {
+        "databaseURL": DATABASE_URL
+    })
+
+firebase_ref = db.reference("realtime_data/latest")
+
+
+# =====================================================
+# LIGHTGBM MODEL CONFIG
+# =====================================================
+MODEL_PATH = "lightgbm_flood_probability.pkl"
+
+try:
+    model = joblib.load(MODEL_PATH)
+    USE_REAL_MODEL = True
+    print("LightGBM model loaded successfully.")
+except Exception as e:
+    model = None
+    USE_REAL_MODEL = False
+    print("Cannot load LightGBM model. Using simulated prediction.")
+    print(e)
+
+
+# =====================================================
+# CNFF NORMALIZATION CONFIG
+# Adjust these values based on your system/study area
+# =====================================================
+R_MIN = 0
+R_MAX = 150      # rainfall max reference, mm
+
+W_MIN = 0
+W_MAX = 200      # water level max reference, cm
+
+M_MIN = 0
+M_MAX = 100      # soil moisture max reference, %
+
+
+# =====================================================
+# HELPER FUNCTIONS
+# =====================================================
+def normalize(value, min_value, max_value):
+    """
+    Min-Max normalization:
+    Xn = (X - Xmin) / (Xmax - Xmin)
+    Output is clipped to [0, 1].
+    """
+    if max_value == min_value:
+        return 0.0
+
+    value = max(min(value, max_value), min_value)
+    return (value - min_value) / (max_value - min_value)
+
+
+def calculate_cnff_score(rainfall, water_level, soil_moisture):
+    """
+    CNFF_score = w1 * Rn + w2 * Wn + w3 * Mn
+
+    Dynamic weights:
+    If soil moisture < 80%:
+        w1 = 0.4, w2 = 0.3, w3 = 0.3
+    If soil moisture >= 80%:
+        w1 = 0.5, w2 = 0.3, w3 = 0.2
+    """
+
+    r_n = normalize(rainfall, R_MIN, R_MAX)
+    w_n = normalize(water_level, W_MIN, W_MAX)
+    m_n = normalize(soil_moisture, M_MIN, M_MAX)
+
+    if soil_moisture < 80:
+        w1, w2, w3 = 0.4, 0.3, 0.3
+    else:
+        w1, w2, w3 = 0.5, 0.3, 0.2
+
+    cnff_score = (w1 * r_n) + (w2 * w_n) + (w3 * m_n)
+
+    return {
+        "cnff_score": cnff_score,
+        "rainfall_score": r_n,
+        "water_score": w_n,
+        "soil_score": m_n,
+        "weights": {
+            "w1_rainfall": w1,
+            "w2_water": w2,
+            "w3_soil": w3
+        }
+    }
+
+
+def predict_flood_probability(packet):
+    """
+    LightGBM input features:
+    Rainfall_3day
+    Rainfall_7day
+    Rainfall_14day
+    Rainfall_cumsum7
+    Is_Monsoon
+    """
+
+    feature_names = [
+        "Rainfall_3day",
+        "Rainfall_7day",
+        "Rainfall_14day",
+        "Rainfall_cumsum7",
+        "Is_Monsoon"
+    ]
+
+    # If these fields are not sent from ESP32,
+    # use fallback values for testing.
+    rainfall_3day = packet.get("Rainfall_3day", packet.get("rainfall", 0))
+    rainfall_7day = packet.get("Rainfall_7day", packet.get("rainfall", 0) * 2)
+    rainfall_14day = packet.get("Rainfall_14day", packet.get("rainfall", 0) * 3)
+    rainfall_cumsum7 = packet.get("Rainfall_cumsum7", rainfall_7day)
+    is_monsoon = packet.get("Is_Monsoon", 1)
+
+    features = [
+        rainfall_3day,
+        rainfall_7day,
+        rainfall_14day,
+        rainfall_cumsum7,
+        is_monsoon
+    ]
+
+    if USE_REAL_MODEL:
+        input_df = pd.DataFrame([features], columns=feature_names)
+        probability = model.predict_proba(input_df)[0][1]
+        return float(probability), dict(zip(feature_names, features))
+
+    # Simulated prediction if no model exists
+    probability = min((rainfall_7day / 300) * 0.6 + (rainfall_cumsum7 / 350) * 0.4, 1)
+    return float(probability), dict(zip(feature_names, features))
+
+
+def calculate_ffi(cnff_score, flood_probability):
+    """
+    FFI = alpha * CNFF_score + beta * P_flood
+    """
+    alpha = 0.5
+    beta = 0.5
+
+    ffi = alpha * cnff_score + beta * flood_probability
+    return ffi
+
+
+def classify_warning(ffi):
+    if ffi < 0.25:
+        return "LOW"
+    elif ffi < 0.50:
+        return "MEDIUM"
+    elif ffi < 0.75:
+        return "HIGH"
+    else:
+        return "VERY HIGH"
+
+
+def upload_to_firebase(data):
+    upload_start = time.time()
+
+    firebase_ref.set(data)
+
+    upload_end = time.time()
+    upload_latency = round(upload_end - upload_start, 3)
+
+    data["upload_latency"] = upload_latency
+    data["timestamp"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    firebase_ref.set(data)
+
+    return upload_latency
+
+
+# =====================================================
+# LoRa RECEIVE FUNCTION
+# =====================================================
+def receive_lora_packet():
+    """
+    Replace this function with your real LoRa receive code.
+
+    The function must return a JSON string received from ESP32.
+    Example:
+    '{"node_id":"ESP32_NODE_01","rainfall":85.5,"water_level":145,"soil_moisture":82}'
+    """
+
+    # DEMO packet for testing
+    demo_packet = {
+        "node_id": "ESP32_NODE_01",
+        "rainfall": 120.0,
+        "water_level": 180.0,
+        "soil_moisture": 85.0,
+
+        # LightGBM features
+        "Rainfall_3day": 160.0,
+        "Rainfall_7day": 320.0,
+        "Rainfall_14day": 450.0,
+        "Rainfall_cumsum7": 340.0,
+        "Is_Monsoon": 1
+    }
+
+    time.sleep(5)
+    return json.dumps(demo_packet)
+
+
+# =====================================================
+# MAIN PROCESSING PIPELINE
+# =====================================================
+def process_packet(packet):
+    edge_start = time.perf_counter()
+
+    rainfall = float(packet.get("rainfall", 0))
+    water_level = float(packet.get("water_level", 0))
+    soil_moisture = float(packet.get("soil_moisture", 0))
+
+    # 1. CNFF calculation
+    cnff_result = calculate_cnff_score(
+        rainfall,
+        water_level,
+        soil_moisture
+    )
+
+    cnff_score = cnff_result["cnff_score"]
+
+    # 2. LightGBM prediction
+    flood_probability, lightgbm_features = predict_flood_probability(packet)
+
+    # 3. FFI calculation
+    ffi = calculate_ffi(cnff_score, flood_probability)
+
+    # 4. Warning classification
+    warning_level = classify_warning(ffi)
+
+    edge_end = time.perf_counter()
+    edge_runtime_ms = (edge_end - edge_start) * 1000
+
+    data = {
+        "node_id": packet.get("node_id", "ESP32_NODE_01"),
+
+        "rainfall": round(rainfall, 2),
+        "water_level": round(water_level, 2),
+        "soil_moisture": round(soil_moisture, 2),
+
+        "rainfall_score": round(cnff_result["rainfall_score"], 3),
+        "water_score": round(cnff_result["water_score"], 3),
+        "soil_score": round(cnff_result["soil_score"], 3),
+
+        "w1_rainfall": cnff_result["weights"]["w1_rainfall"],
+        "w2_water": cnff_result["weights"]["w2_water"],
+        "w3_soil": cnff_result["weights"]["w3_soil"],
+
+        "cnff_score": round(cnff_score, 3),
+        "flood_probability": round(flood_probability, 3),
+        "ffi": round(ffi, 3),
+        "warning_level": warning_level,
+
+        "Rainfall_3day": lightgbm_features["Rainfall_3day"],
+        "Rainfall_7day": lightgbm_features["Rainfall_7day"],
+        "Rainfall_14day": lightgbm_features["Rainfall_14day"],
+        "Rainfall_cumsum7": lightgbm_features["Rainfall_cumsum7"],
+        "Is_Monsoon": lightgbm_features["Is_Monsoon"],
+
+        "edge_runtime": round(edge_runtime_ms, 3),
+        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    }
+
+    return data
+
+
+def main():
+    print("Gateway started...")
+    print("Waiting for LoRa packets...")
+
+    while True:
+        try:
+            # 1. Receive LoRa packet
+            raw_packet = receive_lora_packet()
+            print("\nRaw LoRa packet:", raw_packet)
+
+            # 2. Parse JSON
+            packet = json.loads(raw_packet)
+
+            # 3. Process CNFF + LightGBM + FFI
+            data = process_packet(packet)
+
+            print("CNFF Score:", data["cnff_score"])
+            print("Flood Probability:", data["flood_probability"])
+            print("FFI:", data["ffi"])
+            print("Warning Level:", data["warning_level"])
+            print("Weights:",
+                  data["w1_rainfall"],
+                  data["w2_water"],
+                  data["w3_soil"])
+
+            # 4. Upload to Firebase
+            upload_latency = upload_to_firebase(data)
+
+            print("Uploaded to Firebase.")
+            print("Upload latency:", upload_latency, "s")
+
+        except json.JSONDecodeError:
+            print("Invalid JSON packet:", raw_packet)
+
+        except Exception as e:
+            print("Error:", e)
+
+        time.sleep(1)
+
+
+if __name__ == "__main__":
+    main()
